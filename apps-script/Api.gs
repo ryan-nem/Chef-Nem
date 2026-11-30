@@ -10,11 +10,19 @@
  *   cnTick      runs every 15 minutes and sends notifications when due
  *   cnTestPush  optional: run from the editor to send a test notification
  *
+ * 1.1.0: approving puts the week's dinners on the Meals calendar right away
+ *        (Settings > Meals calendar ID) and tells everyone else it's approved;
+ *        long weekly headlines are shortened to one line in the app.
+ * 1.2.0: per-day Approve, Replace and Move on the Plan tab (Meal Plan > Approved
+ *        column, added automatically). After the week is approved, changes to
+ *        today or later update the Meals calendar and notify the others.
+ *        Settings > Go-to dinners feeds the Replace list.
+ *
  * It does not define doGet, so an existing app served by doGet keeps working.
  * Everything family-specific is read from the sheet's Settings tab.
  */
 
-var CN_VERSION = '1.0.0';
+var CN_VERSION = '1.2.0';
 
 function doPost(e) { return CN.handle(e); }
 
@@ -203,6 +211,7 @@ var CN = (function () {
       dinner: str(get(t, row, 'Dinner')),
       lunches: lunches,
       note: str(get(t, row, 'Note')),
+      approved: str(get(t, row, 'Approved')),
       made: str(get(t, row, 'Made')),
       rating: str(get(t, row, 'Rating'))
     };
@@ -255,10 +264,11 @@ var CN = (function () {
     var pt = table(TAB.plan), people = lunchPeople(pt);
     var plan = [], checkin = [];
     var ciStart = weekOf ? addDays(weekOf, -9) : '', ciEnd = weekOf ? addDays(weekOf, -3) : '';
-    var seenCheckin = {};
+    var seenCheckin = {}, liked = [];
     pt.rows.forEach(function (row) {
       var p = planRow(pt, row, people);
       if (!p.date) return;
+      if (p.rating === 'Liked' && p.dinner && p.weekOf !== weekOf) liked.unshift(cleanDish(p.dinner));
       if (p.weekOf === weekOf) plan.push(p);
       if (weekOf && p.date >= ciStart && p.date <= ciEnd) seenCheckin[p.date] = p; // latest row per date wins
     });
@@ -327,9 +337,16 @@ var CN = (function () {
         budget: Number(setting('Food budget', tw.map['Budget'] || '250')) || 250,
         deliveryDays: list('Delivery days', 'Saturday,Sunday,Monday'),
         never: list('Never include', 'shellfish'),
-        firebase: firebasePublic()
+        firebase: firebasePublic(),
+        goTos: list('Go-to dinners')
       },
-      week: tw.map,
+      today: fmt(new Date(), 'yyyy-MM-dd'),
+      liked: liked.filter(function (x, i) { return x && liked.indexOf(x) === i; }).slice(0, 15),
+      week: (function () {
+        var w = {}; Object.keys(tw.map).forEach(function (k) { w[k] = tw.map[k]; });
+        if (w['Headline']) w['Headline'] = shortTitle(w['Headline']);
+        return w;
+      })(),
       people: people,
       plan: plan,
       checkin: checkin,
@@ -360,8 +377,95 @@ var CN = (function () {
       var s = state();
       if (s.allergy.length) fail('Blocked: this plan includes ' + s.allergy[0].term + ' (' + s.allergy[0].where + '). Fix the plan first.');
       writeThisWeek(tw, { 'Status': 'Approved', 'Approved by': str(a.who), 'Approved at': nowIso() });
-      return { ok: true, week: tw.map };
+      var pt = planTable();
+      weekRows(pt, tw.map['Week of']).forEach(function (row) {
+        if (!str(get(pt, row, 'Approved'))) setCell(pt, row.row, 'Approved', str(a.who) || 'Yes');
+      });
+      SpreadsheetApp.flush();
+      var cal = {};
+      try { cal = dinnersToCalendar(tw.map); } catch (err) { cal = { error: String(err && err.message || err) }; }
+      try {
+        var others = list('People').filter(function (p) { return lc(p) !== lc(a.who); });
+        if (others.length) {
+          sendTo(others, 'Plan approved', (str(a.who) || 'Someone') + ' approved this week\'s plan.' +
+            (cal.added || cal.updated ? ' Dinners are on the calendar.' : ''), '#plan');
+        }
+      } catch (err) { /* notifications are optional */ }
+      return { ok: true, week: tw.map, calendar: cal };
     });
+  }
+
+  // Puts each dinner for the week on the Meals calendar as an all-day "Dinner: ..." event.
+  // Updates existing Dinner events instead of duplicating them. A new dish that isn't
+  // approved (decision not Yes) is left for the wrap-up run, which picks the swap.
+  function dinnersToCalendar(week) {
+    var id = setting('Meals calendar ID');
+    if (!id) return { skipped: 'No Meals calendar ID in Settings.' };
+    var cal = CalendarApp.getCalendarById(id);
+    if (!cal) return { skipped: 'Meals calendar not found.' };
+    var weekOf = str(week['Week of']);
+    if (!weekOf) return { skipped: 'No week.' };
+    var decision = str(week['New dish decision']);
+    var appName = setting('App name', 'Chef Nem');
+    var desc = 'Recipe: coming soon in the ' + appName + ' app (Recipes tab).';
+    var pt = table(TAB.plan), people = lunchPeople(pt), byDate = {};
+    pt.rows.forEach(function (row) {
+      var p = planRow(pt, row, people);
+      if (p.date && p.weekOf === weekOf) byDate[p.date] = p;
+    });
+    var res = { added: 0, updated: 0, removed: 0, left: [] };
+    // Remember each Dinner event's description (recipe link) so a moved dinner keeps it.
+    var descByTitle = {};
+    for (var j = 0; j < 7; j++) {
+      var yj = addDays(weekOf, j).split('-');
+      cal.getEventsForDay(new Date(+yj[0], +yj[1] - 1, +yj[2])).forEach(function (ev) {
+        if (ev.isAllDayEvent() && /^Dinner:/i.test(ev.getTitle())) descByTitle[ev.getTitle()] = ev.getDescription();
+      });
+    }
+    for (var i = 0; i < 7; i++) {
+      var ymd = addDays(weekOf, i), parts = ymd.split('-');
+      var day = new Date(+parts[0], +parts[1] - 1, +parts[2]);
+      var existing = cal.getEventsForDay(day).filter(function (ev) {
+        return ev.isAllDayEvent() && /^Dinner:/i.test(ev.getTitle()) &&
+          fmt(ev.getAllDayStartDate(), 'yyyy-MM-dd') === ymd;
+      });
+      var p = byDate[ymd], dinner = p ? str(p.dinner) : '';
+      if (/\(new dish\)/i.test(dinner) && decision !== 'Yes') { res.left.push(ymd); continue; }
+      var name = dinner.replace(/\s*\(new dish\)\s*/i, ' ').trim();
+      if (!name || /^no dinner/i.test(name)) {
+        existing.forEach(function (ev) { ev.deleteEvent(); res.removed++; });
+        continue;
+      }
+      var title = 'Dinner: ' + name;
+      if (existing.length) {
+        if (existing[0].getTitle() !== title) {
+          existing[0].setTitle(title);
+          existing[0].setDescription(descByTitle[title] !== undefined ? descByTitle[title] : desc);
+        }
+        existing.slice(1).forEach(function (ev) { ev.deleteEvent(); res.removed++; });
+        res.updated++;
+      } else {
+        var ev = cal.createAllDayEvent(title, day, { description: descByTitle[title] !== undefined ? descByTitle[title] : desc });
+        ev.removeAllReminders();
+        res.added++;
+      }
+    }
+    return res;
+  }
+
+  // The app's title is one line: keep the weekly headline short.
+  function shortTitle(h) {
+    h = str(h);
+    var max = 26;
+    if (h.length <= max) return h;
+    var cut = h.split(/[,.;:(]| - | then /)[0].trim();
+    if (cut.length >= 4 && cut.length <= max) return cut;
+    var words = h.split(/\s+/), outStr = '';
+    for (var i = 0; i < words.length; i++) {
+      if ((outStr + ' ' + words[i]).trim().length > max - 1) break;
+      outStr = (outStr + ' ' + words[i]).trim();
+    }
+    return (outStr || h.slice(0, max - 1)) + '…';
   }
 
   function setField(a) {
@@ -430,6 +534,108 @@ var CN = (function () {
           .forEach(function (r) { ft.sheet.deleteRow(r); });
       }
       return { ok: true };
+    });
+  }
+
+  // ---------- day-by-day plan changes (1.2.0) ----------
+
+  function cleanDish(d) { return str(d).replace(/\s*\(new dish\)\s*/i, ' ').trim(); }
+
+  // The Meal Plan tab, with an "Approved" column added if it's missing.
+  function planTable() {
+    var t = table(TAB.plan);
+    if (!t.sheet) fail('No "Meal Plan" tab found.');
+    if (t.idx['approved'] === undefined) {
+      var col = t.headers.length + 1;
+      t.sheet.getRange(1, col).setValue('Approved').setFontWeight('bold');
+      SpreadsheetApp.flush();
+      t = table(TAB.plan);
+    }
+    return t;
+  }
+  function weekRows(t, weekOf) {
+    return t.rows.filter(function (row) {
+      return dateStr(get(t, row, 'Week of')) === weekOf && dateStr(get(t, row, 'Date'));
+    });
+  }
+  function dayRow(t, weekOf, date) {
+    var hit = null;
+    weekRows(t, weekOf).forEach(function (row) { if (dateStr(get(t, row, 'Date')) === date) hit = row; });
+    if (!hit) fail('Couldn\'t find that day in this week\'s plan. Pull down to refresh.');
+    return hit;
+  }
+  function dayName(ymd) {
+    var p = ymd.split('-');
+    return Utilities.formatDate(new Date(Date.UTC(+p[0], +p[1] - 1, +p[2], 12)), 'UTC', 'EEE');
+  }
+  // After the week is approved: only today or later can change, and the calendar follows.
+  function afterChange(tw, who, dates, message) {
+    if (str(tw.map['Status']) === 'Draft') return {};
+    SpreadsheetApp.flush();
+    var cal = {};
+    try { cal = dinnersToCalendar(tw.map); } catch (err) { cal = { error: String(err && err.message || err) }; }
+    try {
+      var others = list('People').filter(function (p) { return lc(p) !== lc(who); });
+      if (others.length) sendTo(others, 'Dinner plan changed', (str(who) || 'Someone') + ' ' + message, '#plan');
+    } catch (err) { /* notifications are optional */ }
+    return cal;
+  }
+  function checkEditable(tw, dates) {
+    if (str(tw.map['Status']) === 'Draft') return;
+    var today = fmt(new Date(), 'yyyy-MM-dd');
+    dates.forEach(function (d) { if (d < today) fail('That day has passed, so it can\'t be changed.'); });
+  }
+
+  function dayApprove(a) {
+    return withLock(function () {
+      var tw = readThisWeek();
+      requireWeek(tw, a.weekOf);
+      var t = planTable(), row = dayRow(t, tw.map['Week of'], str(a.date));
+      setCell(t, row.row, 'Approved', a.approved ? (str(a.who) || 'Yes') : '');
+      return { ok: true };
+    });
+  }
+
+  function replaceDinner(a) {
+    var dinner = str(a.dinner).replace(/\s+/g, ' ');
+    if (!dinner) fail('Type or pick a dinner.');
+    if (dinner.length > 120) fail('Keep the dinner name under 120 characters.');
+    var hits = allergyHits([{ where: 'the new dinner', text: dinner }]);
+    if (hits.length) fail('Blocked: "' + dinner + '" includes ' + hits[0].term + '.');
+    return withLock(function () {
+      var tw = readThisWeek();
+      requireWeek(tw, a.weekOf);
+      var date = str(a.date);
+      checkEditable(tw, [date]);
+      var t = planTable(), row = dayRow(t, tw.map['Week of'], date);
+      var old = cleanDish(get(t, row, 'Dinner'));
+      setCell(t, row.row, 'Dinner', dinner);
+      setCell(t, row.row, 'Note', 'Changed by ' + (str(a.who) || 'app') + (old ? ' · was ' + old : ''));
+      setCell(t, row.row, 'Approved', str(a.who) || 'Yes');
+      var cal = afterChange(tw, a.who, [date], 'changed ' + dayName(date) + ' dinner to ' + dinner + '.');
+      return { ok: true, calendar: cal };
+    });
+  }
+
+  // Swaps the dinners (with their notes and approval) between two days. Lunches stay put.
+  function moveDinner(a) {
+    return withLock(function () {
+      var tw = readThisWeek();
+      requireWeek(tw, a.weekOf);
+      var from = str(a.from), to = str(a.to);
+      if (!from || !to || from === to) fail('Pick a different day.');
+      checkEditable(tw, [from, to]);
+      var t = planTable(), weekOf = tw.map['Week of'];
+      var rf = dayRow(t, weekOf, from), rt = dayRow(t, weekOf, to);
+      if (str(tw.map['Status']) === 'Draft' && str(get(t, rt, 'Approved'))) {
+        fail(dayName(to) + ' is already approved. Undo its approval first.');
+      }
+      var cols = ['Dinner', 'Note', 'Approved'];
+      var vf = cols.map(function (c) { return get(t, rf, c); }), vt = cols.map(function (c) { return get(t, rt, c); });
+      cols.forEach(function (c, i) { setCell(t, rf.row, c, vt[i]); setCell(t, rt.row, c, vf[i]); });
+      var moved = cleanDish(vf[0]) || 'dinner';
+      var cal = afterChange(tw, a.who, [from, to], 'moved ' + moved + ' to ' + dayName(to) + '.');
+      return { ok: true, calendar: cal };
     });
   }
 
@@ -685,8 +891,10 @@ var CN = (function () {
     });
     ScriptApp.newTrigger('cnTick').timeBased().everyMinutes(15).create();
     UrlFetchApp.getRequest('https://fcm.googleapis.com/'); // asks for the "connect to external service" permission now
+    var calId = setting('Meals calendar ID'), calNote = '';
+    if (calId) calNote = CalendarApp.getCalendarById(calId) ? ' Meals calendar found.' : ' Meals calendar ID not found: check Settings.';
     var msg = 'Chef Nem API ' + CN_VERSION + ' is set up. Reminders check every 15 minutes. ' +
-      (serviceAccount() ? 'Notification key found.' : 'Next: add the CN_FCM_SERVICE_ACCOUNT script property.') +
+      (serviceAccount() ? 'Notification key found.' : 'Next: add the CN_FCM_SERVICE_ACCOUNT script property.') + calNote +
       (props().getProperty('CN_PASS_HASH') ? ' Passcode is set.' : ' Create the passcode from the app.');
     Logger.log(msg);
     return msg;
@@ -701,6 +909,9 @@ var CN = (function () {
     checkin: checkin,
     grocery: grocery,
     star: star,
+    dayApprove: dayApprove,
+    replaceDinner: replaceDinner,
+    moveDinner: moveDinner,
     registerDevice: registerDevice,
     unregisterDevice: unregisterDevice,
     testPush: testPush
